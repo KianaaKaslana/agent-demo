@@ -1,5 +1,6 @@
 .env*
 !.env.example
+mcp_servers.json
 __pycache__/
 *.py[cod]
 .venv*/

@@ -1,35 +1,49 @@
 """Command-line entry point for the demo agent."""
 
+import asyncio
+from pathlib import Path
+
 from agent import ChatAgent
 from agent.llm import LLMClient
+from agent.mcp_client import MCPToolBridge, load_server_configs
 from agent.settings import Settings
+
+
+async def run_cli(settings: Settings) -> None:
+    configs = load_server_configs(Path("mcp_servers.json"))
+    async with MCPToolBridge(configs) as mcp:
+        agent = ChatAgent(
+            LLMClient(settings),
+            system_prompt=settings.system_prompt,
+        )
+        if mcp.tools:
+            print(f"Agent 已启动，已连接 {len(mcp.tools)} 个 MCP 工具，输入 exit 退出。")
+        else:
+            print("Agent 已启动，未配置 MCP 工具，输入 exit 退出。")
+
+        while True:
+            try:
+                user_input = input("你：").strip()
+            except EOFError:
+                break
+
+            if user_input.lower() in {"exit", "quit", "q"}:
+                break
+
+            try:
+                print(f"Agent：{await agent.run(user_input, mcp)}")
+            except Exception as exc:
+                print(f"请求失败：{exc}")
 
 
 def main() -> None:
     try:
         settings = Settings.from_env()
-        agent = ChatAgent(
-            LLMClient(settings),
-            system_prompt=settings.system_prompt,
-        )
+        asyncio.run(run_cli(settings))
     except ValueError as exc:
         print(f"配置错误：{exc}")
-        return
-
-    print("Agent 已启动，输入 exit 退出。")
-    while True:
-        try:
-            user_input = input("你：").strip()
-        except EOFError:
-            break
-
-        if user_input.lower() in {"exit", "quit", "q"}:
-            break
-
-        try:
-            print(f"Agent：{agent.run(user_input)}")
-        except Exception as exc:
-            print(f"请求失败：{exc}")
+    except Exception as exc:
+        print(f"启动失败：{exc}")
 
 
 if __name__ == "__main__":
