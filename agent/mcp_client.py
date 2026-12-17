@@ -3,6 +3,7 @@
 from contextlib import AsyncExitStack
 from dataclasses import dataclass
 import json
+import os
 from pathlib import Path
 import re
 from typing import Any
@@ -45,8 +46,29 @@ def load_server_configs(path: Path) -> list[MCPServerConfig]:
         ):
             raise ValueError(f"MCP server '{name}' env must contain string values.")
 
-        configs.append(MCPServerConfig(name, command, args, env))
+        configs.append(
+            MCPServerConfig(
+                name=name,
+                command=_expand_environment(command),
+                args=[_expand_environment(arg) for arg in args],
+                env={key: _expand_environment(value) for key, value in env.items()},
+            )
+        )
     return configs
+
+
+def _expand_environment(value: str) -> str:
+    expanded = os.path.expandvars(value)
+    missing = re.search(
+        r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|%([A-Za-z_][A-Za-z0-9_]*)%",
+        expanded,
+    )
+    if missing:
+        variable = missing.group(1) or missing.group(2)
+        raise ValueError(
+            f"Set the '{variable}' environment variable before starting the agent."
+        )
+    return expanded
 
 
 class MCPToolBridge:
@@ -76,10 +98,17 @@ class MCPToolBridge:
         return self._openai_tools
 
     async def _connect(self, config: MCPServerConfig) -> None:
+        project_dir = Path(__file__).resolve().parent.parent
+        command_path = Path(config.command)
+        command = config.command
+        if not command_path.is_absolute() and ("/" in command or "\\" in command):
+            command = str(project_dir / command_path)
+
         server_params = StdioServerParameters(
-            command=config.command,
+            command=command,
             args=config.args,
             env=config.env,
+            cwd=str(project_dir),
         )
         read_stream, write_stream = await self._stack.enter_async_context(
             stdio_client(server_params)
