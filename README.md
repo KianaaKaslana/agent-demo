@@ -42,6 +42,7 @@ SYSTEM_PROMPT=你是一个专注于 Python 编程的助手，请给出简洁、�
 ```
 
 中转站需要提供 OpenAI 风格的 `chat.completions` 接口和工具调用能力。`LLM_BASE_URL` 一般填写到接口的 `/v1` 根路径。
+Agent 会逐段输出模型回复，因此中转站需要支持流式响应。
 
 ## MCP 工具
 

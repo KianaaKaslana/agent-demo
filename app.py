@@ -30,10 +30,18 @@ async def run_cli(settings: Settings) -> None:
             if user_input.lower() in {"exit", "quit", "q"}:
                 break
 
+            print("Agent：", end="", flush=True)
             try:
-                print(f"Agent：{await agent.run(user_input, mcp)}")
+                await agent.run(
+                    user_input,
+                    mcp,
+                    on_token=lambda token: print(token, end="", flush=True),
+                )
             except Exception as exc:
+                print()
                 print(f"请求失败：{exc}")
+            else:
+                print()
 
 
 def main() -> None:

@@ -18,15 +18,15 @@ class LLMClient:
             base_url=settings.base_url,
         )
 
-    def chat(
+    def stream_chat(
         self,
         messages: Iterable[dict[str, Any]],
         tools: list[dict[str, Any]] | None = None,
     ) -> Any:
-        response = self._client.chat.completions.create(
+        return self._client.chat.completions.create(
             model=self._settings.model,
             messages=list(messages),
             temperature=self._settings.temperature,
             tools=tools,
+            stream=True,
         )
-        return response.choices[0].message
