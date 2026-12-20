@@ -70,7 +70,9 @@ python -m uvicorn agent.web_app:app --reload --host 127.0.0.1 --port 8000
 
 ### 参考图和生成图片
 
-本地 `mcp_servers.json` 配置 `mcp-image` 后，在 `.env` 填写 `IMAGE_API_KEY`。聊天依然使用 `LLM_API_KEY`。图片 MCP 的 `OPENAI_BASE_URL` 填生图中转站的 OpenAI 兼容地址，通常以 `/v1` 结尾。连接后，点击输入区「生图」，或直接输入「生成一张日落插画」等请求，网页会调用图片 MCP。通过「参考图」可为当前消息上传最多 4 张静态 PNG、JPEG、WebP，单张最大 10 MB，发送时会用这些图片进行编辑。生成图片可点开预览、下载，或选择「用作参考」继续编辑。
+点击输入区「图片」可在一条消息里附上最多 4 张静态 PNG、JPEG、WebP，单张最大 10 MB。附图后提问「这是什么」等问题时，图片会随该轮消息发送给聊天模型。`LLM_MODEL` 和聊天中转站需要支持 OpenAI 兼容的图片输入。
+
+生成和编辑图片通过 `mcp-image` 完成。在本地 `mcp_servers.json` 配置图片 MCP，并在 `.env` 填写 `IMAGE_API_KEY`。图片 MCP 的 `OPENAI_BASE_URL` 填生图中转站的 OpenAI 兼容地址，通常以 `/v1` 结尾。连接后，可点击输入区「生图」或「改图」，也可直接输入「生成一张日落插画」等明确请求。生成的图片可打开预览、下载，或通过「用作参考」加到下一条消息。
 
 Node.js 22.23 或以上版本可用 `npm install --prefix .tools/mcp-image mcp-image@0.20.1` 安装。将以下可选配置加入本地 `mcp_servers.json` 的顶层对象：
 

@@ -97,8 +97,6 @@ def create_app() -> FastAPI:
             manager.require_session(session_id)
         except SessionNotFoundError as exc:
             raise HTTPException(status_code=404, detail="会话不存在") from exc
-        if not manager.image_enabled:
-            raise HTTPException(status_code=409, detail="图片 MCP 未连接")
         data = bytearray()
         async for chunk in request.stream():
             if len(data) + len(chunk) > MAX_UPLOAD_BYTES:

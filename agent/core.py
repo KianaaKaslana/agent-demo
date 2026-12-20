@@ -1,6 +1,6 @@
 """Core agent loop and conversation state."""
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Collection, Sequence
 import json
 from typing import Any
 
@@ -45,8 +45,12 @@ class ChatAgent:
             message for message in self._messages if message["role"] == "system"
         ] + messages
 
-    def context_bytes(self, tools: list[dict[str, Any]] | None) -> int:
-        context = {"messages": self._messages, "tools": tools or []}
+    def context_bytes(
+        self,
+        tools: list[dict[str, Any]] | None,
+        messages: list[dict[str, Any]] | None = None,
+    ) -> int:
+        context = {"messages": self._messages if messages is None else messages, "tools": tools or []}
         return len(json.dumps(context, ensure_ascii=False, separators=(",", ":")).encode())
 
     async def run(
@@ -58,7 +62,8 @@ class ChatAgent:
         on_status: Callable[[str], None] | None = None,
         on_usage: Callable[[int, Any], None] | None = None,
         call_tool: Callable[[str, dict[str, Any]], Awaitable[str]] | None = None,
-        context_note: str = "",
+        image_urls: Sequence[str] = (),
+        excluded_tools: Collection[str] = (),
     ) -> str:
         text = user_input.strip()
         if not text:
@@ -68,18 +73,30 @@ class ChatAgent:
             return reply
 
         original_length = len(self._messages)
-        self._messages.append({
+        user_message = {"role": "user", "content": text}
+        self._messages.append(user_message)
+        vision_message = {
             "role": "user",
-            "content": f"{text}\n\n{context_note}" if context_note else text,
-        })
+            "content": [
+                {"type": "text", "text": text},
+                *({"type": "image_url", "image_url": {"url": url}} for url in image_urls),
+            ],
+        }
+        tools = [
+            tool for tool in (mcp.tools if mcp else [])
+            if tool["function"]["name"] not in excluded_tools
+        ] or None
         try:
             for _ in range(8):
-                tools = (mcp.tools or None) if mcp else None
-                context_bytes = self.context_bytes(tools) if on_usage else 0
+                messages = self._messages
+                if image_urls:
+                    messages = self._messages.copy()
+                    messages[original_length] = vision_message
+                context_bytes = self.context_bytes(tools, messages) if on_usage else 0
                 if on_status:
                     on_status("thinking")
                 content, tool_calls, usage = await self._stream_response(
-                    self._messages,
+                    messages,
                     tools=tools,
                     on_token=on_token,
                 )
@@ -103,13 +120,13 @@ class ChatAgent:
                     on_status("tool")
                 invoke_tool = call_tool or mcp.call_tool
                 for tool_call in tool_calls:
+                    name = tool_call["function"]["name"]
+                    if name in excluded_tools:
+                        raise RuntimeError(f"Tool unavailable for this request: {name}")
                     arguments = MCPToolBridge.parse_arguments(
                         tool_call["function"]["arguments"]
                     )
-                    result = await invoke_tool(
-                        tool_call["function"]["name"],
-                        arguments,
-                    )
+                    result = await invoke_tool(name, arguments)
                     self._messages.append(
                         {
                             "role": "tool",

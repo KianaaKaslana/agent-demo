@@ -17,7 +17,7 @@ from .core import ChatAgent
 from .llm import LLMClient
 from .mcp_client import MCPToolBridge, load_server_configs
 from .settings import Settings
-from .web_images import IMAGE_TOOL, WebImages
+from .web_images import IMAGE_TOOL, WebImages, image_data_url
 
 
 logger = logging.getLogger(__name__)
@@ -29,6 +29,14 @@ IMAGE_REQUEST = re.compile(
     r"|[^。！？?\n]{0,48}(?:图片|图像|插画|海报|头像|壁纸|封面)))"
     r"|^(?:please\s+)?(?:draw|generate|create)\s+(?:me\s+)?"
     r"(?:an?\s+)?(?:image|portrait|illustration|picture|poster)\b",
+    re.IGNORECASE,
+)
+EDIT_REQUEST = re.compile(
+    r"^(?:(?:请|帮我|给我|麻烦)\s*)*"
+    r"(?:修图|去背景|换背景|改背景|抠图|给(?:这|该|附)图上色|"
+    r"(?:修改|编辑|重绘|裁剪|去除|移除|美化|调整)(?:这|该|附|图片|背景)|"
+    r"(?:把|将)[^。！？?\n]{1,36}(?:改成|换成|去掉|删掉|变成|调成|裁成))"
+    r"|^(?:please\s+)?(?:edit|crop|redraw)\s+(?:this|the)\s+(?:image|photo|picture)\b",
     re.IGNORECASE,
 )
 
@@ -295,7 +303,13 @@ class WebSessionManager:
         if state.lock.locked():
             raise SessionBusyError("This session is already generating a response.")
         references = [self.images.find(session_id, image_id) for image_id in (image_ids or [])]
-        direct_image = image_mode or bool(references) or bool(IMAGE_REQUEST.match(user_input.lstrip()))
+        prompt = user_input.strip()
+        direct_image = (
+            image_mode
+            or bool(IMAGE_REQUEST.match(prompt))
+            or bool(references and EDIT_REQUEST.match(prompt))
+        )
+        visual_question = bool(references) and not direct_image
         if direct_image and not self.image_enabled:
             raise ValueError("图片 MCP 未连接，无法生成或编辑图片")
         await state.lock.acquire()
@@ -362,10 +376,15 @@ class WebSessionManager:
                     ])
                 else:
                     try:
+                        image_urls = (
+                            await asyncio.to_thread(lambda: [image_data_url(path) for path in references])
+                            if visual_question else []
+                        )
                         reply = await state.agent.run(
                             user_input, self._mcp, on_token=on_token, on_usage=on_usage,
                             on_status=lambda phase: events.put_nowait(("status", phase)),
-                            call_tool=call_tool,
+                            call_tool=call_tool, image_urls=image_urls,
+                            excluded_tools=(IMAGE_TOOL,) if visual_question else (),
                         )
                     except Exception:
                         if not generated:
@@ -414,7 +433,12 @@ class WebSessionManager:
                 state.agent.restore_transcript(checkpoint)
                 logger.exception("Web agent turn failed.")
                 status = getattr(exc, "status_code", None)
-                detail = f"中转站请求失败（HTTP {status}）" if isinstance(status, int) else "本轮回复失败，请查看服务日志"
+                if visual_question and status in {400, 415, 422}:
+                    detail = f"聊天中转站拒绝了图片输入（HTTP {status}），请检查 LLM_MODEL 是否支持看图"
+                elif isinstance(status, int):
+                    detail = f"中转站请求失败（HTTP {status}）"
+                else:
+                    detail = "本轮回复失败，请查看服务日志"
                 events.put_nowait(("metrics", self._metrics(state)))
                 events.put_nowait(("error", detail))
 

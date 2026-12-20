@@ -1,5 +1,6 @@
 """Session-scoped image files for the local Web app."""
 
+from base64 import b64encode
 from io import BytesIO
 from pathlib import Path
 import re
@@ -16,6 +17,11 @@ MAX_REFERENCES = 4
 FORMATS = {"PNG": ".png", "JPEG": ".jpg", "WEBP": ".webp"}
 MEDIA_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".webp": "image/webp"}
 IMAGE_ID = re.compile(r"[a-f0-9]{32}\.(?:png|jpg|webp)")
+
+
+def image_data_url(path: Path) -> str:
+    encoded = b64encode(path.read_bytes()).decode("ascii")
+    return f"data:{MEDIA_TYPES[path.suffix]};base64,{encoded}"
 
 
 def validated_suffix(data: bytes) -> str:
