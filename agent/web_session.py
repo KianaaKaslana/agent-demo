@@ -22,6 +22,7 @@ from .web_images import IMAGE_TOOL, WebImages, image_data_url
 
 
 logger = logging.getLogger(__name__)
+loop_logger = logging.getLogger("uvicorn.error.agent_loop")
 
 IMAGE_REQUEST = re.compile(
     r"^(?:(?:能不能|可以|麻烦|请|帮我|给我|为我|直接)\s*)*"
@@ -178,7 +179,9 @@ class WebSessionManager:
             )
 
     def _new_agent(self) -> ChatAgent:
-        return ChatAgent(self._llm, system_prompt=self._settings.system_prompt)
+        return ChatAgent(
+            self._llm, system_prompt=self._settings.system_prompt, loop_logger=loop_logger
+        )
 
     def _save_session(self, session_id: str, state: SessionState) -> None:
         messages_json = json.dumps({

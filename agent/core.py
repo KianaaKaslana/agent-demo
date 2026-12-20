@@ -1,18 +1,33 @@
 """Core agent loop and conversation state."""
 
+from asyncio import CancelledError
 from collections.abc import Awaitable, Callable, Collection, Sequence
 import json
+import logging
+from time import perf_counter
 from typing import Any
+from uuid import uuid4
 
 from .llm import LLMClient
 from .mcp_client import MCPToolBridge
 
 
+logger = logging.getLogger(__name__)
+MAX_TOOL_ROUNDS = 8
+
+
 class ChatAgent:
     """A conversational agent with streamed LLM and MCP tool responses."""
 
-    def __init__(self, llm: LLMClient, system_prompt: str | None = None) -> None:
+    def __init__(
+        self,
+        llm: LLMClient,
+        system_prompt: str | None = None,
+        *,
+        loop_logger: logging.Logger = logger,
+    ) -> None:
         self._llm = llm
+        self._loop_logger = loop_logger
         self._messages: list[dict[str, Any]] = []
         if system_prompt:
             self._messages.append({"role": "system", "content": system_prompt})
@@ -86,8 +101,10 @@ class ChatAgent:
             tool for tool in (mcp.tools if mcp else [])
             if tool["function"]["name"] not in excluded_tools
         ] or None
+        turn_id = uuid4().hex
         try:
-            for _ in range(8):
+            for round_number in range(1, MAX_TOOL_ROUNDS + 1):
+                round_log = f"Agent loop turn={turn_id} round={round_number}/{MAX_TOOL_ROUNDS}"
                 messages = self._messages
                 if image_urls:
                     messages = self._messages.copy()
@@ -95,11 +112,14 @@ class ChatAgent:
                 context_bytes = self.context_bytes(tools, messages) if on_usage else 0
                 if on_status:
                     on_status("thinking")
+                self._loop_logger.info("%s model_started", round_log)
                 content, tool_calls, usage = await self._stream_response(
                     messages,
                     tools=tools,
                     on_token=on_token,
                 )
+                tool_names = [call["function"]["name"] for call in tool_calls]
+                self._loop_logger.info("%s requested_tools=%r", round_log, tool_names)
                 if on_usage:
                     on_usage(context_bytes, usage)
                 if not tool_calls:
@@ -119,14 +139,31 @@ class ChatAgent:
                 if on_status:
                     on_status("tool")
                 invoke_tool = call_tool or mcp.call_tool
-                for tool_call in tool_calls:
-                    name = tool_call["function"]["name"]
-                    if name in excluded_tools:
-                        raise RuntimeError(f"Tool unavailable for this request: {name}")
-                    arguments = MCPToolBridge.parse_arguments(
-                        tool_call["function"]["arguments"]
+                for call_number, tool_call in enumerate(tool_calls, start=1):
+                    function = tool_call["function"]
+                    name = function["name"]
+                    tool_log = f"{round_log} call={call_number} tool={name!r}"
+                    self._loop_logger.info("%s tool_started", tool_log)
+                    tool_started_at = perf_counter()
+                    try:
+                        if name in excluded_tools:
+                            raise RuntimeError(f"Tool unavailable for this request: {name}")
+                        arguments = MCPToolBridge.parse_arguments(function["arguments"])
+                        result = await invoke_tool(name, arguments)
+                    except (Exception, CancelledError) as exc:
+                        self._loop_logger.warning(
+                            "%s status=failed error=%s elapsed_ms=%.1f",
+                            tool_log,
+                            type(exc).__name__,
+                            (perf_counter() - tool_started_at) * 1000,
+                        )
+                        raise
+                    self._loop_logger.info(
+                        "%s status=%s elapsed_ms=%.1f",
+                        tool_log,
+                        "mcp_error" if result.startswith("MCP tool error:") else "ok",
+                        (perf_counter() - tool_started_at) * 1000,
                     )
-                    result = await invoke_tool(name, arguments)
                     self._messages.append(
                         {
                             "role": "tool",
@@ -134,8 +171,11 @@ class ChatAgent:
                             "content": result,
                         }
                     )
+            self._loop_logger.warning(
+                "%s round_limit_reached", round_log
+            )
             raise RuntimeError(
-                "The agent exceeded the maximum of 8 MCP tool-call rounds."
+                f"The agent exceeded the maximum of {MAX_TOOL_ROUNDS} MCP tool-call rounds."
             )
         except BaseException:
             del self._messages[original_length:]

@@ -1,6 +1,7 @@
 """Command-line entry point for the demo agent."""
 
 import asyncio
+import logging
 from pathlib import Path
 
 from agent import ChatAgent
@@ -49,6 +50,8 @@ async def run_cli(settings: Settings) -> None:
 
 
 def main() -> None:
+    logging.basicConfig()
+    logging.getLogger("agent.core").setLevel(logging.INFO)
     try:
         settings = Settings.from_env()
         asyncio.run(run_cli(settings))
