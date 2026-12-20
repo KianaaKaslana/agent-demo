@@ -18,6 +18,7 @@ class MCPServerConfig:
     command: str
     args: list[str]
     env: dict[str, str]
+    disabled_tools: set[str] | None = None
 
 
 def load_server_configs(path: Path) -> list[MCPServerConfig]:
@@ -45,6 +46,7 @@ def load_server_configs(path: Path) -> list[MCPServerConfig]:
         command = item.get("command")
         args = item.get("args", [])
         env = item.get("env", {})
+        disabled_tools = item.get("disabled_tools", [])
         if not isinstance(command, str) or not command:
             raise ValueError(f"MCP server '{name}' needs a command string.")
         if not isinstance(args, list) or not all(isinstance(arg, str) for arg in args):
@@ -54,6 +56,10 @@ def load_server_configs(path: Path) -> list[MCPServerConfig]:
             for key, value in env.items()
         ):
             raise ValueError(f"MCP server '{name}' env must contain string values.")
+        if not isinstance(disabled_tools, list) or not all(
+            isinstance(tool, str) and tool for tool in disabled_tools
+        ):
+            raise ValueError(f"MCP server '{name}' disabled_tools must be a list of tool names.")
 
         configs.append(
             MCPServerConfig(
@@ -61,6 +67,7 @@ def load_server_configs(path: Path) -> list[MCPServerConfig]:
                 command=_expand_environment(command),
                 args=[_expand_environment(arg) for arg in args],
                 env={key: _expand_environment(value) for key, value in env.items()},
+                disabled_tools=set(disabled_tools),
             )
         )
     return configs
@@ -106,6 +113,9 @@ class MCPToolBridge:
     def tools(self) -> list[dict[str, Any]]:
         return self._openai_tools
 
+    def has_tool(self, name: str) -> bool:
+        return name in self._tool_map
+
     async def _connect(self, config: MCPServerConfig) -> None:
         project_dir = Path(__file__).resolve().parent.parent
         command_path = Path(config.command)
@@ -129,6 +139,8 @@ class MCPToolBridge:
 
         response = await session.list_tools()
         for tool in response.tools:
+            if config.disabled_tools and tool.name in config.disabled_tools:
+                continue
             function_name = self._function_name(config.name, tool.name)
             if function_name in self._tool_map:
                 raise ValueError(f"Duplicate MCP tool name '{function_name}'.")

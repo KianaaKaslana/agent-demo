@@ -12,11 +12,42 @@
   },
   "github": {
     "command": ".tools/github-mcp-server.exe",
-    "args": ["stdio"],
+    "args": [
+      "stdio"
+    ],
     "env": {
       "GITHUB_PERSONAL_ACCESS_TOKEN": "${GITHUB_PERSONAL_ACCESS_TOKEN}",
       "GITHUB_READ_ONLY": "1",
       "GITHUB_TOOLSETS": "repos,issues,pull_requests"
     }
+  },
+  "playwright": {
+    "command": "node",
+    "args": [
+      ".tools/playwright-mcp/node_modules/@playwright/mcp/cli.js",
+      "--headless",
+      "--browser",
+      "chrome",
+      "--timeout-navigation",
+      "20000",
+      "--timeout-action",
+      "12000",
+      "--timeout-settle",
+      "300",
+      "--viewport-size",
+      "800x700",
+      "--image-responses",
+      "omit",
+      "--isolated",
+      "--snapshot-mode",
+      "none",
+      "--output-dir",
+      ".data/playwright-mcp"
+    ],
+    "env": {},
+    "enabled_if_env": "IMAGE_API_KEY",
+    "disabled_tools": [
+      "browser_run_code_unsafe"
+    ]
   }
 }

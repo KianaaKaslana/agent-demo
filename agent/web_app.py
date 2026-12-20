@@ -61,7 +61,12 @@ def create_app() -> FastAPI:
 
     @app.get("/api/health")
     async def health() -> dict[str, str | bool]:
-        return {"status": "ok", "image_enabled": app.state.session_manager.image_enabled}
+        manager: WebSessionManager = app.state.session_manager
+        return {
+            "status": "ok",
+            "image_enabled": manager.image_enabled,
+            "image_search_enabled": manager.image_search_enabled,
+        }
 
     @app.post("/api/sessions")
     async def create_session() -> dict[str, str]:

@@ -29,6 +29,18 @@
               </figcaption>
             </figure>
           </div>
+          <div v-if="message.references?.length" class="image-grid image-references">
+            <figure class="image-card" v-for="reference in message.references" :key="reference.id">
+              <a :href="reference.url" target="_blank" rel="noopener" aria-label="查看人物参考图">
+                <img :src="reference.url" :alt="reference.title" loading="lazy" />
+              </a>
+              <figcaption>
+                <span>{{ reference.title }}</span>
+                <a :href="reference.source" target="_blank" rel="noopener">查看来源</a>
+                <a :href="reference.download_url">下载参考图</a>
+              </figcaption>
+            </figure>
+          </div>
         </div>
       </article>
     </template>
@@ -63,6 +75,7 @@
             <span class="pulse-dot" :class="{ 'offline': !imageEnabled }" aria-hidden="true"></span>
             <span>图片 MCP {{ imageEnabled ? '已连接' : '未连接' }}</span>
           </div>
+          <div class="runtime-line"><span>人物图片搜索</span><span class="runtime-value" :class="{ 'unavailable': !imageSearchEnabled }">{{ imageSearchEnabled ? '可用' : '未连接' }}</span></div>
         </div>
       </aside>
       <button v-if="historyOpen" class="history-backdrop" type="button" @click="historyOpen = false"
@@ -111,7 +124,7 @@
               <div class="avatar" aria-hidden="true">A</div>
               <div class="thinking">
                 <span class="thinking-dots" aria-hidden="true"><i></i><i></i><i></i></span>
-                {{ phase === 'image' ? '正在处理图片' : phase === 'tool' ? '正在调用工具' : phase === 'upload' ? '正在上传图片' : '正在思考' }}
+                {{ phase === 'reference' ? '正在查找人物参考图' : phase === 'image' ? '正在处理图片' : phase === 'tool' ? '正在调用工具' : phase === 'upload' ? '正在上传图片' : '正在思考' }}
               </div>
             </div>
           </div>

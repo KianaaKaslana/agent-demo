@@ -74,7 +74,14 @@ python -m uvicorn agent.web_app:app --reload --host 127.0.0.1 --port 8000
 
 生成和编辑图片通过 `mcp-image` 完成。在本地 `mcp_servers.json` 配置图片 MCP，并在 `.env` 填写 `IMAGE_API_KEY`。图片 MCP 的 `OPENAI_BASE_URL` 填生图中转站的 OpenAI 兼容地址，通常以 `/v1` 结尾。连接后，可点击输入区「生图」或「改图」，也可直接输入「生成一张日落插画」等明确请求。生成的图片可打开预览、下载，或通过「用作参考」加到下一条消息。
 
-Node.js 22.23 或以上版本可用 `npm install --prefix .tools/mcp-image mcp-image@0.20.1` 安装。将以下可选配置加入本地 `mcp_servers.json` 的顶层对象：
+Node.js 22 或以上版本可用以下命令安装图片和 Playwright MCP：
+
+```powershell
+npm install --prefix .tools/mcp-image --save-exact mcp-image@0.20.1
+npm install --prefix .tools/playwright-mcp --save-exact @playwright/mcp@0.0.88
+```
+
+Playwright MCP 使用本机 Chrome 或 Edge。若没有可用浏览器，执行 `.\.tools\playwright-mcp\node_modules\.bin\playwright.cmd install chrome`。将以下配置加入本地 `mcp_servers.json` 的顶层对象：
 
 ```json
 {
@@ -89,16 +96,34 @@ Node.js 22.23 或以上版本可用 `npm install --prefix .tools/mcp-image mcp-i
       "SKIP_PROMPT_ENHANCEMENT": "true",
       "IMAGE_OUTPUT_DIR": "./.data/generated-images"
     }
+  },
+  "playwright": {
+    "enabled_if_env": "IMAGE_API_KEY",
+    "command": "node",
+    "args": [
+      ".tools/playwright-mcp/node_modules/@playwright/mcp/cli.js",
+      "--headless",
+      "--browser",
+      "chrome",
+      "--snapshot-mode",
+      "none",
+      "--output-dir",
+      ".data/playwright-mcp"
+    ],
+    "env": {},
+    "disabled_tools": ["browser_run_code_unsafe"]
   }
 }
 ```
 
 `mcp-image@0.20.1` 的 OpenAI provider 默认使用 `gpt-image-2.6-flare` 或 `gpt-image-2.6-sunburst`。如果中转站使用不同的模型 ID，可在图片 MCP 的 Node 参数中加入 `--import` 和 `./integrations/mcp-image/relay-models.mjs`，放在 MCP 入口文件前。然后在该 MCP 的 `env` 中配置 `IMAGE_MODEL_FLARE` 和 `IMAGE_MODEL_SUNBURST` 为中转站列出的 ID。这个配置同时适用于生成和编辑图片。
 
+没有附图的生图请求会先由聊天模型判断是否涉及指定人物。人物请求会在同一轮通过 Playwright MCP 打开 Bing 图片搜索，让聊天模型核对最多 6 张候选缩略图，并将匹配的缩略图作为外貌参考交给图片 MCP。成功后，页面会展示参考缩略图、图片标题和来源链接。找不到可靠匹配的图片时会在本轮说明原因。人物识别和图片匹配需要支持视觉输入的聊天模型。Playwright MCP 可通过 `--proxy-server` 配置代理。
+
 ### 上下文和 Token
 
 - 「上下文」显示消息和工具定义的 UTF-8 序列化大小。「最近请求输入」显示最近一次模型响应报告的输入 Token。
-- 「本轮」累加一轮 Agent 循环中各次模型请求的输入和输出 Token。「会话累计」累加该会话已保存的用量。直连图片工具的请求没有聊天模型 Token，图片 API 的计费由生图中转站记录。
+- 「本轮」累加一轮内各次聊天模型请求的输入和输出 Token，包含生图前的人物识别和参考图核验。「会话累计」累加该会话已保存的用量。图片 API 的计费由生图中转站记录。
 - 流式响应由 SSE 推送。等待模型或调用工具时会显示动画。中转站少报或未返回 Token 时，界面会显示已知部分或「中转站未返回」。
 
 ## MCP 工具

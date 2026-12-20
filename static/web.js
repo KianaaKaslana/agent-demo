@@ -97,6 +97,7 @@ createApp({
     const phase = ref("");
     const historyOpen = ref(false);
     const imageEnabled = ref(false);
+    const imageSearchEnabled = ref(false);
     const imageMode = ref(false);
     const attachments = ref([]);
     const imagePicker = ref(null);
@@ -172,6 +173,7 @@ createApp({
     onMounted(() => navigate(async () => {
       const [health] = await Promise.all([json("/api/health"), loadList()]);
       imageEnabled.value = health.image_enabled === true;
+      imageSearchEnabled.value = health.image_search_enabled === true;
       const requestedId = new URL(location.href).searchParams.get("session_id");
       const id = requestedId || sessions.value[0]?.session_id;
       if (!id) return createSession();
@@ -288,6 +290,7 @@ createApp({
         imageMode.value = false;
         const session = await json("/api/sessions/" + sessionId.value);
         title.value = session.title;
+        reply.references = session.messages[session.messages.length - 1]?.references || [];
         await loadList();
       } catch (failure) {
         if (!finished) {
@@ -305,7 +308,7 @@ createApp({
 
     return {
       sessions, sessionId, title, messages, metrics, draft, error, pending, phase,
-      historyOpen, imageEnabled, imageMode, attachments, imagePicker, chatInput, chatLog, locked,
+      historyOpen, imageEnabled, imageSearchEnabled, imageMode, attachments, imagePicker, chatInput, chatLog, locked,
       newSession, openSession, resetSession, addFiles, removeAttachment, reuseImage,
       pickPrompt, onKeyDown, send, formatNumber, formatSize, formatUsage, tokenDetails,
     };

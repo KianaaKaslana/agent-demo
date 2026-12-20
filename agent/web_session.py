@@ -16,6 +16,7 @@ import uuid
 from .core import ChatAgent
 from .llm import LLMClient
 from .mcp_client import MCPToolBridge, load_server_configs
+from .portrait_reference import PortraitUnavailable, resolve_portrait
 from .settings import Settings
 from .web_images import IMAGE_TOOL, WebImages, image_data_url
 
@@ -24,9 +25,10 @@ logger = logging.getLogger(__name__)
 
 IMAGE_REQUEST = re.compile(
     r"^(?:(?:能不能|可以|麻烦|请|帮我|给我|为我|直接)\s*)*"
-    r"(?:画(?:一|个|张|幅)|生图|(?:生成|绘制|制作|创建|做)"
+    r"(?:画[^。！？?\n]{0,40}(?:图片|图像|插画|海报|头像|壁纸|封面|人像|肖像|画像|人物|角色|图标|贴纸|照片)"
+    r"|生图|(?:生成|绘制|制作|创建|做)"
     r"(?:\s*(?:一|两|三|几|\d+)\s*[张幅]\s*(?!\s|[表单票卡])"
-    r"|[^。！？?\n]{0,48}(?:图片|图像|插画|海报|头像|壁纸|封面)))"
+    r"|[^。！？?\n]{0,48}(?:图片|图像|插画|海报|头像|壁纸|封面|人像|肖像|画像|人物|角色|图标|贴纸|照片)))"
     r"|^(?:please\s+)?(?:draw|generate|create)\s+(?:me\s+)?"
     r"(?:an?\s+)?(?:image|portrait|illustration|picture|poster)\b",
     re.IGNORECASE,
@@ -103,6 +105,7 @@ class WebSessionManager:
         self._mcp_configs = load_server_configs(project_root / "mcp_servers.json")
         self._llm = LLMClient(settings)
         self._mcp = MCPToolBridge(self._mcp_configs)
+        self._reference_lock = asyncio.Lock()
         self._database_path = database_path or project_root / ".data" / "conversations.sqlite3"
         output_dir = next(
             (config.env.get("IMAGE_OUTPUT_DIR", "./output")
@@ -252,6 +255,13 @@ class WebSessionManager:
     def image_enabled(self) -> bool:
         return any(tool["function"]["name"] == IMAGE_TOOL for tool in self._mcp.tools)
 
+    @property
+    def image_search_enabled(self) -> bool:
+        return (
+            self._mcp.has_tool("playwright__browser_navigate")
+            and self._mcp.has_tool("playwright__browser_evaluate")
+        )
+
     def _metrics(self, state: SessionState, context_bytes: int | None = None) -> dict[str, Any]:
         return {
             "context_bytes": (
@@ -316,6 +326,7 @@ class WebSessionManager:
 
         events: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
         generated: list[dict[str, str]] = []
+        reference_images: list[dict[str, str]] = []
         usage = TokenUsage()
         last_prompt_tokens = None
         review_needed = "图片已生成。模型后续回复中断，请在下方查看图片。"
@@ -335,15 +346,49 @@ class WebSessionManager:
 
         async def call_tool(name: str, arguments: dict[str, Any]) -> str:
             if name != IMAGE_TOOL:
+                if name.startswith("playwright__"):
+                    async with self._reference_lock:
+                        return await self._mcp.call_tool(name, arguments)
                 return await self._mcp.call_tool(name, arguments)
 
             stem = uuid.uuid4().hex
             arguments = {**arguments, "fileName": stem + ".png"}
             arguments.pop("inputImagePaths", None)
+            temporary_reference = None
             if references:
                 arguments["inputImagePaths"] = [str(path) for path in references]
-            result = await self._mcp.call_tool(name, arguments)
+            else:
+                events.put_nowait(("status", "reference"))
+                portrait = await resolve_portrait(
+                    self._llm, prompt, on_usage, self._mcp, self._reference_lock
+                )
+                if portrait is not None:
+                    try:
+                        temporary_reference = self.images.save(session_id, portrait.data)
+                    except ValueError as exc:
+                        raise PortraitUnavailable("找到人物图片，但参考图无法读取，本轮没有生成图片。") from exc
+                    arguments["inputImagePaths"] = [str(temporary_reference)]
+                    arguments["prompt"] += (
+                        "\nUse the reference for the subject's recognizable appearance only. "
+                        "Follow the requested scene, style and composition."
+                    )
+                    reference_images.append({
+                        **self.images.describe(session_id, temporary_reference),
+                        "title": portrait.title,
+                        "source": portrait.source,
+                    })
+            try:
+                events.put_nowait(("status", "image"))
+                result = await self._mcp.call_tool(name, arguments)
+            except BaseException:
+                if temporary_reference is not None:
+                    temporary_reference.unlink(missing_ok=True)
+                    reference_images.clear()
+                raise
             if result.startswith("MCP tool error:"):
+                if temporary_reference is not None:
+                    temporary_reference.unlink(missing_ok=True)
+                    reference_images.clear()
                 detail = "图片生成失败，请检查图片中转站的模型和 API Key"
                 try:
                     raw_status = json.loads(result.removeprefix("MCP tool error:"))["error"]["details"]["statusCode"]
@@ -358,6 +403,9 @@ class WebSessionManager:
                     self.images.import_result, session_id, stem, resource_uri
                 )
             except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                if temporary_reference is not None:
+                    temporary_reference.unlink(missing_ok=True)
+                    reference_images.clear()
                 logger.warning("Could not import the image returned by MCP.", exc_info=True)
                 raise ImageGenerationError("图片已生成，网页读取图片文件失败") from None
             generated.append(self.images.describe(session_id, path))
@@ -367,9 +415,11 @@ class WebSessionManager:
             checkpoint = state.agent.transcript
             try:
                 if direct_image:
-                    events.put_nowait(("status", "image"))
-                    await call_tool(IMAGE_TOOL, {"prompt": user_input.strip()})
-                    reply = "图片已编辑。" if references else "图片已生成。"
+                    try:
+                        await call_tool(IMAGE_TOOL, {"prompt": prompt})
+                        reply = "图片已编辑。" if references else "图片已生成。"
+                    except PortraitUnavailable as exc:
+                        reply = str(exc)
                     state.agent.restore_history([
                         {"role": "user", "content": user_input.strip()},
                         {"role": "assistant", "content": reply},
@@ -386,6 +436,12 @@ class WebSessionManager:
                             call_tool=call_tool, image_urls=image_urls,
                             excluded_tools=(IMAGE_TOOL,) if visual_question else (),
                         )
+                    except PortraitUnavailable as exc:
+                        reply = str(exc)
+                        state.agent.restore_history([
+                            {"role": "user", "content": prompt},
+                            {"role": "assistant", "content": reply},
+                        ])
                     except Exception:
                         if not generated:
                             raise
@@ -403,6 +459,11 @@ class WebSessionManager:
                     },
                     {"role": "assistant", "content": reply, "images": generated},
                 ]
+                if reference_images and generated:
+                    messages[-1]["references"] = reference_images
+                    portrait = reference_images[0]
+                    reply += f"\n\n人物参考图：[查看来源]({portrait['source']})。"
+                    messages[-1]["content"] = reply
                 title = state.title
                 if not state.messages:
                     first_line = " ".join(user_input.split())
