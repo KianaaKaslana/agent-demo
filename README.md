@@ -10,8 +10,11 @@ agent-demo/
 │   ├── core.py       # Agent 对话状态和运行逻辑
 │   ├── llm.py        # OpenAI 兼容接口客户端
 │   ├── mcp_client.py # MCP stdio 客户端与工具桥接
-│   └── settings.py   # 环境变量配置
+│   ├── settings.py   # 环境变量配置
+│   ├── web_app.py    # FastAPI Web 入口
+│   └── web_session.py # Web 会话和流式事件管理
 ├── app.py            # 命令行入口
+├── static/            # Web 聊天页面
 ├── .env.example      # 配置示例
 ├── mcp_servers.example.json # MCP 服务配置示例
 └── requirements.txt  # Python 依赖
@@ -43,6 +46,58 @@ SYSTEM_PROMPT=你是一个专注于 Python 编程的助手，请给出简洁、�
 
 中转站需要提供 OpenAI 风格的 `chat.completions` 接口和工具调用能力。`LLM_BASE_URL` 一般填写到接口的 `/v1` 根路径。
 Agent 会逐段输出模型回复，因此中转站需要支持流式响应。
+
+## Web 界面
+
+Web 聊天界面使用 Vue 3 和 FastAPI。前端依赖随静态文件加载，启动 Web 服务即可使用。
+助手回复支持常见 Markdown，包括表格、列表、标题和代码块。
+对话历史和用量保存在本地 SQLite，图片保存在 `.data/chat-images/`。重启后可从左侧列表打开对话、查看图片和下载原图。
+
+### 运行 Web 服务器
+
+在仓库目录执行：
+
+```powershell
+# mcp_servers.json 启用了 GitHub MCP 时需要这一行
+$env:GITHUB_PERSONAL_ACCESS_TOKEN = gh auth token
+python -m pip install -r requirements.txt
+python -m uvicorn agent.web_app:app --reload --host 127.0.0.1 --port 8000
+```
+
+然后在浏览器中打开 http://127.0.0.1:8000 即可使用聊天界面。
+
+如果暂时不使用 GitHub MCP，可以在本地 `mcp_servers.json` 中移除 `github` 配置后再启动。不要把访问令牌写进仓库文件。
+
+### 参考图和生成图片
+
+本地 `mcp_servers.json` 配置 `mcp-image` 后，在 `.env` 填写 `IMAGE_API_KEY`。聊天依然使用 `LLM_API_KEY`。图片 MCP 的 `OPENAI_BASE_URL` 填生图中转站的 OpenAI 兼容地址，通常以 `/v1` 结尾。连接后，点击输入区「生图」，或直接输入「生成一张日落插画」等请求，网页会调用图片 MCP。通过「参考图」可为当前消息上传最多 4 张静态 PNG、JPEG、WebP，单张最大 10 MB，发送时会用这些图片进行编辑。生成图片可点开预览、下载，或选择「用作参考」继续编辑。
+
+Node.js 22.23 或以上版本可用 `npm install --prefix .tools/mcp-image mcp-image@0.20.1` 安装。将以下可选配置加入本地 `mcp_servers.json` 的顶层对象：
+
+```json
+{
+  "mcp-image": {
+    "enabled_if_env": "IMAGE_API_KEY",
+    "command": "node",
+    "args": [".tools/mcp-image/node_modules/mcp-image/dist/index.js"],
+    "env": {
+      "OPENAI_API_KEY": "${IMAGE_API_KEY}",
+      "OPENAI_BASE_URL": "https://your-image-relay.example.com/v1",
+      "IMAGE_PROVIDER": "openai",
+      "SKIP_PROMPT_ENHANCEMENT": "true",
+      "IMAGE_OUTPUT_DIR": "./.data/generated-images"
+    }
+  }
+}
+```
+
+`mcp-image@0.20.1` 的 OpenAI provider 默认使用 `gpt-image-2.6-flare` 或 `gpt-image-2.6-sunburst`。如果中转站使用不同的模型 ID，可在图片 MCP 的 Node 参数中加入 `--import` 和 `./integrations/mcp-image/relay-models.mjs`，放在 MCP 入口文件前。然后在该 MCP 的 `env` 中配置 `IMAGE_MODEL_FLARE` 和 `IMAGE_MODEL_SUNBURST` 为中转站列出的 ID。这个配置同时适用于生成和编辑图片。
+
+### 上下文和 Token
+
+- 「上下文」显示消息和工具定义的 UTF-8 序列化大小。「最近请求输入」显示最近一次模型响应报告的输入 Token。
+- 「本轮」累加一轮 Agent 循环中各次模型请求的输入和输出 Token。「会话累计」累加该会话已保存的用量。直连图片工具的请求没有聊天模型 Token，图片 API 的计费由生图中转站记录。
+- 流式响应由 SSE 推送。等待模型或调用工具时会显示动画。中转站少报或未返回 Token 时，界面会显示已知部分或「中转站未返回」。
 
 ## MCP 工具
 

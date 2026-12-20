@@ -33,6 +33,15 @@ def load_server_configs(path: Path) -> list[MCPServerConfig]:
         if not isinstance(item, dict):
             raise ValueError(f"MCP server '{name}' must be a JSON object.")
 
+        enabled_if_env = item.get("enabled_if_env")
+        if enabled_if_env is not None:
+            if not isinstance(enabled_if_env, str) or not re.fullmatch(
+                r"[A-Za-z_][A-Za-z0-9_]*", enabled_if_env
+            ):
+                raise ValueError(f"MCP server '{name}' needs a valid enabled_if_env name.")
+            if not os.getenv(enabled_if_env, "").strip():
+                continue
+
         command = item.get("command")
         args = item.get("args", [])
         env = item.get("env", {})

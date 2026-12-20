@@ -1,0 +1,438 @@
+"""Persistent browser conversations and streamed response coordination."""
+
+import asyncio
+from collections.abc import AsyncIterator
+from contextlib import closing
+from dataclasses import asdict, dataclass, field, replace
+from datetime import datetime, timezone
+import json
+import logging
+from pathlib import Path
+import re
+import sqlite3
+from typing import Any
+import uuid
+
+from .core import ChatAgent
+from .llm import LLMClient
+from .mcp_client import MCPToolBridge, load_server_configs
+from .settings import Settings
+from .web_images import IMAGE_TOOL, WebImages
+
+
+logger = logging.getLogger(__name__)
+
+IMAGE_REQUEST = re.compile(
+    r"^(?:(?:能不能|可以|麻烦|请|帮我|给我|为我|直接)\s*)*"
+    r"(?:画(?:一|个|张|幅)|生图|(?:生成|绘制|制作|创建|做)"
+    r"(?:\s*(?:一|两|三|几|\d+)\s*[张幅]\s*(?!\s|[表单票卡])"
+    r"|[^。！？?\n]{0,48}(?:图片|图像|插画|海报|头像|壁纸|封面)))"
+    r"|^(?:please\s+)?(?:draw|generate|create)\s+(?:me\s+)?"
+    r"(?:an?\s+)?(?:image|portrait|illustration|picture|poster)\b",
+    re.IGNORECASE,
+)
+
+
+class ImageGenerationError(RuntimeError):
+    """A Web image request failed before an image could be shown."""
+
+
+class SessionNotFoundError(KeyError):
+    """Raised when a browser references an unknown session."""
+
+
+class SessionBusyError(RuntimeError):
+    """Raised when a browser starts a second request during generation."""
+
+
+@dataclass
+class TokenUsage:
+    calls: int = 0
+    reported: int = 0
+    prompt: int = 0
+    completion: int = 0
+
+    def add(self, usage: Any) -> None:
+        self.calls += 1
+        if usage is not None:
+            self.reported += 1
+            self.prompt += usage.prompt_tokens
+            self.completion += usage.completion_tokens
+
+    def merged(self, other: "TokenUsage") -> "TokenUsage":
+        return TokenUsage(
+            self.calls + other.calls,
+            self.reported + other.reported,
+            self.prompt + other.prompt,
+            self.completion + other.completion,
+        )
+
+
+@dataclass
+class SessionState:
+    agent: ChatAgent
+    title: str = "新对话"
+    created_at: str = ""
+    updated_at: str = ""
+    messages: list[dict[str, Any]] = field(default_factory=list)
+    turn_usage: TokenUsage = field(default_factory=TokenUsage)
+    session_usage: TokenUsage = field(default_factory=TokenUsage)
+    last_prompt_tokens: int | None = None
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    task: asyncio.Task | None = None
+
+
+class WebSessionManager:
+    """Keep each browser conversation in memory and persist it in SQLite."""
+
+    def __init__(
+        self,
+        settings: Settings,
+        database_path: Path | None = None,
+    ) -> None:
+        self._settings = settings
+        project_root = Path(__file__).resolve().parent.parent
+        self._mcp_configs = load_server_configs(project_root / "mcp_servers.json")
+        self._llm = LLMClient(settings)
+        self._mcp = MCPToolBridge(self._mcp_configs)
+        self._database_path = database_path or project_root / ".data" / "conversations.sqlite3"
+        output_dir = next(
+            (config.env.get("IMAGE_OUTPUT_DIR", "./output")
+             for config in self._mcp_configs if config.name == "mcp-image"),
+            "./.data/generated-images",
+        )
+        self.images = WebImages(self._database_path.parent / "chat-images", project_root / output_dir)
+        self._sessions: dict[str, SessionState] = {}
+        self._initialize_store()
+
+    async def startup(self) -> None:
+        await self._mcp.__aenter__()
+
+    async def cleanup(self) -> None:
+        tasks = [state.task for state in self._sessions.values() if state.task]
+        for task in tasks:
+            if task and not task.done():
+                task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        await self._mcp.__aexit__(None, None, None)
+        await self._llm.close()
+
+    def _initialize_store(self) -> None:
+        self._database_path.parent.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(self._database_path)) as connection:
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS conversations (
+                    session_id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    messages_json TEXT NOT NULL
+                )
+                """
+            )
+            connection.commit()
+            rows = connection.execute(
+                """
+                SELECT session_id, title, created_at, updated_at, messages_json
+                FROM conversations
+                ORDER BY updated_at DESC
+                """
+            ).fetchall()
+
+        for session_id, title, created_at, updated_at, messages_json in rows:
+            try:
+                saved = json.loads(messages_json)
+            except json.JSONDecodeError:
+                saved = []
+            if not isinstance(saved, dict):
+                saved = {"messages": saved if isinstance(saved, list) else []}
+
+            agent = self._new_agent()
+            messages = saved.get("messages", [])
+            if "transcript" in saved:
+                agent.restore_transcript(saved["transcript"])
+            else:
+                agent.restore_history(messages)
+            self._sessions[session_id] = SessionState(
+                agent=agent,
+                title=title,
+                created_at=created_at,
+                updated_at=updated_at,
+                messages=messages,
+                turn_usage=TokenUsage(**saved.get("turn_usage", {})),
+                session_usage=TokenUsage(**saved.get("session_usage", {})),
+                last_prompt_tokens=saved.get("last_prompt_tokens"),
+            )
+
+    def _new_agent(self) -> ChatAgent:
+        return ChatAgent(self._llm, system_prompt=self._settings.system_prompt)
+
+    def _save_session(self, session_id: str, state: SessionState) -> None:
+        messages_json = json.dumps({
+            "messages": state.messages,
+            "transcript": state.agent.transcript,
+            "turn_usage": asdict(state.turn_usage),
+            "session_usage": asdict(state.session_usage),
+            "last_prompt_tokens": state.last_prompt_tokens,
+        }, ensure_ascii=False)
+        with closing(sqlite3.connect(self._database_path, timeout=10)) as connection:
+            with connection:
+                connection.execute(
+                    """
+                    INSERT INTO conversations
+                        (session_id, title, created_at, updated_at, messages_json)
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(session_id) DO UPDATE SET
+                        title = excluded.title,
+                        updated_at = excluded.updated_at,
+                        messages_json = excluded.messages_json
+                    """,
+                    (
+                        session_id,
+                        state.title,
+                        state.created_at,
+                        state.updated_at,
+                        messages_json,
+                    ),
+                )
+
+    async def create_session(self) -> str:
+        session_id = str(uuid.uuid4())
+        now = datetime.now(timezone.utc).isoformat()
+        state = SessionState(
+            agent=self._new_agent(),
+            created_at=now,
+            updated_at=now,
+        )
+        self._save_session(session_id, state)
+        self._sessions[session_id] = state
+        return session_id
+
+    def list_sessions(self) -> list[dict[str, str]]:
+        return [
+            {
+                "session_id": session_id,
+                "title": state.title,
+                "created_at": state.created_at,
+                "updated_at": state.updated_at,
+            }
+            for session_id, state in sorted(
+                self._sessions.items(),
+                key=lambda item: item[1].updated_at,
+                reverse=True,
+            )
+        ]
+
+    def get_session(self, session_id: str) -> dict[str, object]:
+        state = self.require_session(session_id)
+        return {
+            "session_id": session_id,
+            "title": state.title,
+            "messages": state.messages,
+            "metrics": self._metrics(state),
+        }
+
+    def require_session(self, session_id: str) -> SessionState:
+        state = self._sessions.get(session_id)
+        if state is None:
+            raise SessionNotFoundError(session_id)
+        return state
+
+    @property
+    def image_enabled(self) -> bool:
+        return any(tool["function"]["name"] == IMAGE_TOOL for tool in self._mcp.tools)
+
+    def _metrics(self, state: SessionState, context_bytes: int | None = None) -> dict[str, Any]:
+        return {
+            "context_bytes": (
+                state.agent.context_bytes(self._mcp.tools)
+                if context_bytes is None else context_bytes
+            ),
+            "last_prompt_tokens": state.last_prompt_tokens,
+            "turn": asdict(state.turn_usage),
+            "session": asdict(state.session_usage),
+        }
+
+    async def reset_session(self, session_id: str) -> None:
+        state = self.require_session(session_id)
+        if state.lock.locked():
+            raise SessionBusyError("This session is still generating a response.")
+        reset = SessionState(
+            agent=self._new_agent(),
+            created_at=state.created_at,
+            updated_at=datetime.now(timezone.utc).isoformat(),
+        )
+        self._save_session(session_id, reset)
+        self._sessions[session_id] = reset
+
+    async def delete_session(self, session_id: str) -> None:
+        state = self._sessions.get(session_id)
+        if state is None:
+            return
+        if state.task and not state.task.done():
+            state.task.cancel()
+            await asyncio.gather(state.task, return_exceptions=True)
+        self._sessions.pop(session_id, None)
+        with closing(sqlite3.connect(self._database_path, timeout=10)) as connection:
+            with connection:
+                connection.execute(
+                    "DELETE FROM conversations WHERE session_id = ?",
+                    (session_id,),
+                )
+
+    async def start_chat(
+        self,
+        session_id: str,
+        user_input: str,
+        image_ids: list[str] | None = None,
+        *,
+        image_mode: bool = False,
+    ) -> AsyncIterator[tuple[str, Any]]:
+        """Start a response and return an event iterator after acquiring its lock."""
+        state = self.require_session(session_id)
+        if state.lock.locked():
+            raise SessionBusyError("This session is already generating a response.")
+        references = [self.images.find(session_id, image_id) for image_id in (image_ids or [])]
+        direct_image = image_mode or bool(references) or bool(IMAGE_REQUEST.match(user_input.lstrip()))
+        if direct_image and not self.image_enabled:
+            raise ValueError("图片 MCP 未连接，无法生成或编辑图片")
+        await state.lock.acquire()
+
+        events: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
+        generated: list[dict[str, str]] = []
+        usage = TokenUsage()
+        last_prompt_tokens = None
+        review_needed = "图片已生成。模型后续回复中断，请在下方查看图片。"
+
+        def on_token(token: str) -> None:
+            events.put_nowait(("token", token))
+
+        def on_usage(context_bytes: int, reported: Any) -> None:
+            nonlocal last_prompt_tokens
+            last_prompt_tokens = reported.prompt_tokens if reported is not None else None
+            usage.add(reported)
+            draft = replace(
+                state, turn_usage=usage, session_usage=state.session_usage.merged(usage),
+                last_prompt_tokens=last_prompt_tokens,
+            )
+            events.put_nowait(("metrics", self._metrics(draft, context_bytes)))
+
+        async def call_tool(name: str, arguments: dict[str, Any]) -> str:
+            if name != IMAGE_TOOL:
+                return await self._mcp.call_tool(name, arguments)
+
+            stem = uuid.uuid4().hex
+            arguments = {**arguments, "fileName": stem + ".png"}
+            arguments.pop("inputImagePaths", None)
+            if references:
+                arguments["inputImagePaths"] = [str(path) for path in references]
+            result = await self._mcp.call_tool(name, arguments)
+            if result.startswith("MCP tool error:"):
+                detail = "图片生成失败，请检查图片中转站的模型和 API Key"
+                try:
+                    raw_status = json.loads(result.removeprefix("MCP tool error:"))["error"]["details"]["statusCode"]
+                except (ValueError, KeyError, TypeError):
+                    raw_status = None
+                if type(raw_status) is int and 400 <= raw_status <= 599:
+                    detail += f"（HTTP {raw_status}）"
+                raise ImageGenerationError(detail)
+            try:
+                resource_uri = json.loads(result)["resource"]["uri"]
+                path = await asyncio.to_thread(
+                    self.images.import_result, session_id, stem, resource_uri
+                )
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                logger.warning("Could not import the image returned by MCP.", exc_info=True)
+                raise ImageGenerationError("图片已生成，网页读取图片文件失败") from None
+            generated.append(self.images.describe(session_id, path))
+            return "图片已生成，网页会自动在本条回复显示原图和下载按钮。无需输出文件路径。"
+
+        async def run_agent() -> None:
+            checkpoint = state.agent.transcript
+            try:
+                if direct_image:
+                    events.put_nowait(("status", "image"))
+                    await call_tool(IMAGE_TOOL, {"prompt": user_input.strip()})
+                    reply = "图片已编辑。" if references else "图片已生成。"
+                    state.agent.restore_history([
+                        {"role": "user", "content": user_input.strip()},
+                        {"role": "assistant", "content": reply},
+                    ])
+                else:
+                    try:
+                        reply = await state.agent.run(
+                            user_input, self._mcp, on_token=on_token, on_usage=on_usage,
+                            on_status=lambda phase: events.put_nowait(("status", phase)),
+                            call_tool=call_tool,
+                        )
+                    except Exception:
+                        if not generated:
+                            raise
+                        logger.exception("The model turn failed after generating an image.")
+                        reply = review_needed
+                        state.agent.restore_history([
+                            {"role": "user", "content": user_input},
+                            {"role": "assistant", "content": reply},
+                        ])
+
+                messages = state.messages + [
+                    {
+                        "role": "user", "content": user_input.strip(),
+                        "images": [self.images.describe(session_id, path) for path in references],
+                    },
+                    {"role": "assistant", "content": reply, "images": generated},
+                ]
+                title = state.title
+                if not state.messages:
+                    first_line = " ".join(user_input.split())
+                    title = first_line[:36] + ("…" if len(first_line) > 36 else "")
+                updated = replace(
+                    state,
+                    title=title,
+                    updated_at=datetime.now(timezone.utc).isoformat(),
+                    messages=messages,
+                    turn_usage=usage,
+                    session_usage=state.session_usage.merged(usage),
+                    last_prompt_tokens=last_prompt_tokens,
+                )
+                self._save_session(session_id, updated)
+                self._sessions[session_id] = updated
+                for image in generated:
+                    events.put_nowait(("image", image))
+                events.put_nowait(("metrics", self._metrics(updated)))
+                events.put_nowait(("done", reply))
+            except asyncio.CancelledError:
+                state.agent.restore_transcript(checkpoint)
+                raise
+            except ImageGenerationError as exc:
+                state.agent.restore_transcript(checkpoint)
+                events.put_nowait(("metrics", self._metrics(state)))
+                events.put_nowait(("error", str(exc)))
+            except Exception as exc:
+                state.agent.restore_transcript(checkpoint)
+                logger.exception("Web agent turn failed.")
+                status = getattr(exc, "status_code", None)
+                detail = f"中转站请求失败（HTTP {status}）" if isinstance(status, int) else "本轮回复失败，请查看服务日志"
+                events.put_nowait(("metrics", self._metrics(state)))
+                events.put_nowait(("error", detail))
+
+        task = asyncio.create_task(run_agent())
+        state.task = task
+
+        async def event_stream() -> AsyncIterator[tuple[str, Any]]:
+            try:
+                while True:
+                    event = await events.get()
+                    yield event
+                    if event[0] in {"done", "error"}:
+                        break
+            finally:
+                if not task.done():
+                    task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+                self._sessions.get(session_id, state).task = None
+                state.lock.release()
+
+        return event_stream()

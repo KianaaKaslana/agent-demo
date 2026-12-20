@@ -1,6 +1,7 @@
 """Core agent loop and conversation state."""
 
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
+import json
 from typing import Any
 
 from .llm import LLMClient
@@ -8,7 +9,7 @@ from .mcp_client import MCPToolBridge
 
 
 class ChatAgent:
-    """A minimal conversational agent backed by an LLM."""
+    """A conversational agent with streamed LLM and MCP tool responses."""
 
     def __init__(self, llm: LLMClient, system_prompt: str | None = None) -> None:
         self._llm = llm
@@ -16,11 +17,48 @@ class ChatAgent:
         if system_prompt:
             self._messages.append({"role": "system", "content": system_prompt})
 
+    @property
+    def history(self) -> list[dict[str, str]]:
+        """Return the displayable user and assistant conversation history."""
+        return [
+            {"role": message["role"], "content": message["content"]}
+            for message in self._messages
+            if message.get("role") in {"user", "assistant"}
+            and isinstance(message.get("content"), str)
+        ]
+
+    def restore_history(self, messages: list[dict[str, str]]) -> None:
+        """Restore persisted user and assistant messages for a web session."""
+        self._messages.extend(
+            {"role": message["role"], "content": message["content"]}
+            for message in messages
+            if message.get("role") in {"user", "assistant"}
+            and isinstance(message.get("content"), str)
+        )
+
+    @property
+    def transcript(self) -> list[dict[str, Any]]:
+        return [message for message in self._messages if message["role"] != "system"]
+
+    def restore_transcript(self, messages: list[dict[str, Any]]) -> None:
+        self._messages = [
+            message for message in self._messages if message["role"] == "system"
+        ] + messages
+
+    def context_bytes(self, tools: list[dict[str, Any]] | None) -> int:
+        context = {"messages": self._messages, "tools": tools or []}
+        return len(json.dumps(context, ensure_ascii=False, separators=(",", ":")).encode())
+
     async def run(
         self,
         user_input: str,
         mcp: MCPToolBridge | None = None,
         on_token: Callable[[str], None] | None = None,
+        *,
+        on_status: Callable[[str], None] | None = None,
+        on_usage: Callable[[int, Any], None] | None = None,
+        call_tool: Callable[[str, dict[str, Any]], Awaitable[str]] | None = None,
+        context_note: str = "",
     ) -> str:
         text = user_input.strip()
         if not text:
@@ -30,14 +68,23 @@ class ChatAgent:
             return reply
 
         original_length = len(self._messages)
-        self._messages.append({"role": "user", "content": text})
+        self._messages.append({
+            "role": "user",
+            "content": f"{text}\n\n{context_note}" if context_note else text,
+        })
         try:
             for _ in range(8):
-                content, tool_calls = self._stream_response(
+                tools = (mcp.tools or None) if mcp else None
+                context_bytes = self.context_bytes(tools) if on_usage else 0
+                if on_status:
+                    on_status("thinking")
+                content, tool_calls, usage = await self._stream_response(
                     self._messages,
-                    tools=mcp.tools if mcp and mcp.tools else None,
+                    tools=tools,
                     on_token=on_token,
                 )
+                if on_usage:
+                    on_usage(context_bytes, usage)
                 if not tool_calls:
                     self._messages.append(
                         {"role": "assistant", "content": content}
@@ -52,11 +99,14 @@ class ChatAgent:
                         "The LLM requested tools but no MCP server is connected."
                     )
 
+                if on_status:
+                    on_status("tool")
+                invoke_tool = call_tool or mcp.call_tool
                 for tool_call in tool_calls:
                     arguments = MCPToolBridge.parse_arguments(
                         tool_call["function"]["arguments"]
                     )
-                    result = await mcp.call_tool(
+                    result = await invoke_tool(
                         tool_call["function"]["name"],
                         arguments,
                     )
@@ -70,20 +120,23 @@ class ChatAgent:
             raise RuntimeError(
                 "The agent exceeded the maximum of 8 MCP tool-call rounds."
             )
-        except Exception:
+        except BaseException:
             del self._messages[original_length:]
             raise
 
-    def _stream_response(
+    async def _stream_response(
         self,
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]] | None,
         on_token: Callable[[str], None] | None,
-    ) -> tuple[str, list[dict[str, Any]]]:
+    ) -> tuple[str, list[dict[str, Any]], Any]:
         content_parts: list[str] = []
         tool_calls: dict[int, dict[str, Any]] = {}
+        usage = None
 
-        for chunk in self._llm.stream_chat(messages, tools=tools):
+        async for chunk in self._llm.stream_chat(messages, tools=tools):
+            if getattr(chunk, "usage", None) is not None:
+                usage = chunk.usage
             if not chunk.choices:
                 continue
 
@@ -114,7 +167,7 @@ class ChatAgent:
                     call["function"]["arguments"] += function_delta.arguments
 
         ordered_tool_calls = [tool_calls[index] for index in sorted(tool_calls)]
-        return "".join(content_parts), ordered_tool_calls
+        return "".join(content_parts), ordered_tool_calls, usage
 
     @staticmethod
     def _assistant_tool_message(

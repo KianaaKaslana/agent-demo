@@ -1,0 +1,169 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#f4f2ed" />
+    <title>Agent Demo</title>
+    <link rel="stylesheet" href="/static/web.css" />
+    <script defer src="/static/vendor/vue-3.5.48.js"></script>
+    <script defer src="/static/vendor/markdown-it-14.1.1.js"></script>
+    <script defer src="/static/web.js"></script>
+  </head>
+  <body>
+    <noscript>请启用 JavaScript 使用聊天界面。</noscript>
+    <template id="chat-message">
+      <article v-if="message.content || message.images?.length" class="message" :class="message.role">
+        <div class="avatar" aria-hidden="true">{{ message.role === 'user' ? '你' : 'A' }}</div>
+        <div class="message-content">
+          <div v-if="message.role === 'assistant' && message.content" class="markdown" v-html="html"></div>
+          <div v-else-if="message.content">{{ message.content }}</div>
+          <div v-if="message.images?.length" class="image-grid">
+            <figure class="image-card" v-for="image in message.images" :key="image.id">
+              <a :href="image.url" target="_blank" rel="noopener" aria-label="打开原图">
+                <img :src="image.url" :alt="message.role === 'user' ? '参考图' : '生成的图片'" loading="lazy" />
+              </a>
+              <figcaption>
+                <a :href="image.download_url">下载原图</a>
+                <button type="button" :disabled="!canReuse" @click="$emit('reuse', image)">用作参考</button>
+              </figcaption>
+            </figure>
+          </div>
+        </div>
+      </article>
+    </template>
+    <div id="app" class="app-shell" v-cloak>
+      <aside id="history" class="sidebar" :class="{ 'is-open': historyOpen }" aria-label="对话历史">
+        <div class="brand">
+          <div class="brand-mark" aria-hidden="true"><span></span><span></span><span></span></div>
+          <div class="brand-name">Agent Demo</div>
+        </div>
+        <button class="new-chat" type="button" @click="newSession" :disabled="locked" aria-label="新建对话">
+          <span aria-hidden="true">＋</span> 新建对话
+        </button>
+        <section class="sidebar-section">
+          <h2 class="section-label">最近对话</h2>
+          <div class="conversation-list">
+            <button v-for="item in sessions" :key="item.session_id" class="thread-card"
+              :class="{ 'is-active': item.session_id === sessionId }"
+              :aria-current="item.session_id === sessionId ? 'true' : null"
+              :disabled="locked" @click="openSession(item.session_id)">
+              <span class="thread-icon" aria-hidden="true">◌</span>
+              <span class="thread-copy">
+                <strong>{{ item.title }}</strong>
+                <small>{{ new Date(item.updated_at).toLocaleDateString('zh-CN') }}</small>
+              </span>
+            </button>
+            <p v-if="!sessions.length" class="conversation-empty">还没有保存的对话</p>
+          </div>
+        </section>
+        <div class="sidebar-spacer"></div>
+        <div class="runtime-card">
+          <div class="runtime-top">
+            <span class="pulse-dot" :class="{ 'offline': !imageEnabled }" aria-hidden="true"></span>
+            <span>图片 MCP {{ imageEnabled ? '已连接' : '未连接' }}</span>
+          </div>
+        </div>
+      </aside>
+      <button v-if="historyOpen" class="history-backdrop" type="button" @click="historyOpen = false"
+        aria-label="关闭历史面板"></button>
+
+      <main class="workspace">
+        <header class="topbar">
+          <div class="topbar-title">
+            <button class="icon-button history-toggle" type="button" aria-controls="history"
+              :aria-expanded="historyOpen" @click="historyOpen = !historyOpen" aria-label="对话历史">☰</button>
+            <h1>{{ title }}</h1>
+          </div>
+          <button class="reset-button" type="button" @click="resetSession"
+            :disabled="locked || !sessionId || !messages.length">重置对话</button>
+        </header>
+
+        <section class="chat-stage" aria-label="聊天">
+          <div class="chat-messages" ref="chatLog">
+            <div class="welcome-message" v-if="!messages.length && !pending">
+              <div class="welcome-orbit" aria-hidden="true">
+                <div class="orbit-ring ring-one"></div>
+                <div class="orbit-ring ring-two"></div>
+                <div class="orbit-core"><span></span><span></span><span></span></div>
+              </div>
+              <h2>今天想<em>做什么？</em></h2>
+              <div class="suggestions" aria-label="建议问题">
+                <button type="button" @click="pickPrompt('介绍一下你能做什么')" :disabled="locked">
+                  <span class="suggestion-icon icon-spark" aria-hidden="true">✦</span><b>看看 Agent 能做什么</b>
+                </button>
+                <button type="button" @click="pickPrompt('帮我梳理一个简单的项目计划')" :disabled="locked">
+                  <span class="suggestion-icon icon-plan" aria-hidden="true">↗</span><b>梳理项目计划</b>
+                </button>
+                <button v-if="imageEnabled" type="button" @click="pickPrompt('生成一张暖色调的日落插画', true)" :disabled="locked">
+                  <span class="suggestion-icon icon-loop" aria-hidden="true">▧</span><b>生成一张插画</b>
+                </button>
+                <button v-else type="button" @click="pickPrompt('解释一下 Agent loop 是什么')" :disabled="locked">
+                  <span class="suggestion-icon icon-loop" aria-hidden="true">◌</span><b>理解 Agent 循环</b>
+                </button>
+              </div>
+            </div>
+
+            <chat-message v-for="(message, index) in messages" :key="index"
+              :message="message" :can-reuse="imageEnabled && !locked" @reuse="reuseImage"></chat-message>
+
+            <div v-if="pending && phase" class="message thinking-message" role="status">
+              <div class="avatar" aria-hidden="true">A</div>
+              <div class="thinking">
+                <span class="thinking-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+                {{ phase === 'image' ? '正在处理图片' : phase === 'tool' ? '正在调用工具' : phase === 'upload' ? '正在上传参考图' : '正在思考' }}
+              </div>
+            </div>
+          </div>
+
+          <div class="composer-wrap">
+            <form class="composer" @submit.prevent="send">
+              <ul v-if="attachments.length" class="attachments" aria-label="待发送的参考图">
+                <li v-for="(item, index) in attachments" :key="item.url">
+                  <img :src="item.url" :alt="item.name" />
+                  <button type="button" @click="removeAttachment(index)" :disabled="locked"
+                    :aria-label="'移除参考图 ' + item.name">×</button>
+                </li>
+              </ul>
+              <textarea ref="chatInput" class="text-input" v-model="draft" rows="2" maxlength="20000"
+                placeholder="输入消息…" aria-label="输入消息" @keydown="onKeyDown"></textarea>
+              <div v-if="error" class="composer-error" role="alert">{{ error }}</div>
+              <div class="composer-bottom">
+                <div class="composer-actions">
+                  <input type="file" ref="imagePicker" hidden multiple
+                    accept="image/png,image/jpeg,image/webp" @change="addFiles" />
+                  <button class="attach-button" type="button" @click="imagePicker.click()"
+                    :disabled="locked || !imageEnabled || attachments.length >= 4"
+                    :title="imageEnabled ? 'PNG、JPEG 或 WebP，最多 4 张，单张 10 MB' : '图片 MCP 未连接'">
+                    <span aria-hidden="true">＋</span> 参考图
+                  </button>
+                  <button class="attach-button image-mode" type="button" @click="imageMode = !imageMode"
+                    :aria-pressed="imageMode || attachments.length > 0"
+                    :disabled="locked || !imageEnabled || attachments.length > 0">生图</button>
+                  <span class="composer-hint">Enter 发送 · Shift + Enter 换行</span>
+                </div>
+                <button class="send-btn" type="submit" :disabled="locked || !sessionId || !draft.trim()">
+                  发送 <span aria-hidden="true">↑</span>
+                </button>
+              </div>
+            </form>
+            <dl class="metrics" v-if="metrics" aria-label="上下文与 Token 用量">
+              <div title="消息与工具定义的序列化大小，包含系统提示词">
+                <dt>上下文</dt><dd>{{ formatSize(metrics.context_bytes) }}</dd>
+              </div>
+              <div title="最近一次模型请求返回的提示词 Token">
+                <dt>最近请求输入</dt><dd>{{ metrics.last_prompt_tokens == null ? '—' : formatNumber(metrics.last_prompt_tokens) + ' Token' }}</dd>
+              </div>
+              <div :title="tokenDetails(metrics.turn)">
+                <dt>本轮</dt><dd>{{ formatUsage(metrics.turn) }}</dd>
+              </div>
+              <div :title="tokenDetails(metrics.session)">
+                <dt>会话累计</dt><dd>{{ formatUsage(metrics.session) }}</dd>
+              </div>
+            </dl>
+          </div>
+        </section>
+      </main>
+    </div>
+  </body>
+</html>
